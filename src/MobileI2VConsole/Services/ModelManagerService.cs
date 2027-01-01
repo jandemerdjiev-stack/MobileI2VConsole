@@ -51,18 +51,40 @@ public class ModelManagerService : IModelManager, IDisposable
         {
             ct.ThrowIfCancellationRequested();
             var target = Path.Combine(dir, name);
+            string? installError = null;
             if (!File.Exists(target) || new FileInfo(target).Length == 0)
             {
+                var temporary = target + ".installing";
                 try
                 {
+                    if (File.Exists(temporary)) File.Delete(temporary);
                     if (await FileSystem.AppPackageFileExistsAsync($"models/{name}"))
                     {
                         using var source = await FileSystem.OpenAppPackageFileAsync($"models/{name}");
-                        using var destination = File.Create(target);
-                        await source.CopyToAsync(destination, ct);
+                        using (var destination = new FileStream(
+                            temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            await source.CopyToAsync(destination, ct);
+                            await destination.FlushAsync(ct);
+                        }
+
+                        if (!File.Exists(temporary) || new FileInfo(temporary).Length == 0)
+                            throw new IOException($"Packaged model {name} is empty.");
+
+                        File.Move(temporary, target, overwrite: true);
                     }
                 }
                 catch (FileNotFoundException) { }
+                catch (OperationCanceledException)
+                {
+                    try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    installError = $"Could not install {name}: {ex.Message}";
+                    try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                }
             }
 
             var ready = File.Exists(target) && new FileInfo(target).Length > 0;
@@ -70,7 +92,8 @@ public class ModelManagerService : IModelManager, IDisposable
             {
                 IsDownloaded = ready,
                 DownloadProgress = ready ? 1.0 : 0.0,
-                ErrorMessage = ready ? null : $"Missing {name}. Convert the source checkpoints to ONNX and bundle it in Resources/Raw/models/."
+                ErrorMessage = ready ? null : installError ??
+                    $"Missing {name}. Convert the source checkpoints to ONNX and bundle it in Resources/Raw/models/."
             };
             _status[name] = status;
             progress?.Report(status);
