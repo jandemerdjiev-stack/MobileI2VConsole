@@ -11,7 +11,7 @@ class CheckpointCoverageTests(unittest.TestCase):
         validate_checkpoint_coverage([], [])
 
     def test_missing_parameter_is_rejected(self):
-        with self.assertRaisesRegex(RuntimeError, "randomly initialized"):
+        with self.assertRaisesRegex(RuntimeError, "missing model weights"):
             validate_checkpoint_coverage(["blocks.0.attn.qkv.weight"])
 
     def test_unexpected_parameter_is_rejected(self):
