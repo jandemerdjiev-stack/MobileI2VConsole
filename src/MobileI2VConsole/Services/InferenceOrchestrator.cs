@@ -8,7 +8,7 @@ namespace MobileI2VConsole.Services;
 
 /// <summary>
 /// Core pipeline coordinator for image-to-video generation.
-/// Orchestrates VAE encode → Qwen2 text encode → UNet denoising → Turbo-VAED decode.
+/// Orchestrates image encoding → MobileI2V denoising → Turbo-VAED decoding.
 /// </summary>
 public class InferenceOrchestrator : IInferenceOrchestrator
 {
@@ -27,7 +27,6 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     // ── Pipeline progress boundaries ───────────────────────────────────────
     private const double ProgressLoadingModels = 0.00;
     private const double ProgressEncodingImage = 0.10;
-    private const double ProgressEncodingText  = 0.15;
     private const double ProgressDiffusionStart = 0.15;
     private const double ProgressDiffusionEnd   = 0.85;
     private const double ProgressDecodingStart  = 0.85;
@@ -48,6 +47,40 @@ public class InferenceOrchestrator : IInferenceOrchestrator
         IProgress<GenerationProgress>? progress = null,
         CancellationToken ct = default)
     {
+        if (request.Width != VaeOutputW || request.Height != VaeOutputH)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                $"The current decoder contract supports exactly {VaeOutputW}x{VaeOutputH} frames; " +
+                $"requested {request.Width}x{request.Height}.");
+        }
+
+        if (request.FrameCount != OutputFrames)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                $"The current inference pipeline produces exactly {OutputFrames} frames; " +
+                $"requested {request.FrameCount}.");
+        }
+
+        if (request.DiffusionSteps is < 1 or > 2)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                "The current MobileI2V pipeline supports 1 or 2 diffusion steps.");
+        }
+
+        if (request.Fps <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                "Output frame rate must be greater than zero.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Prompt))
+        {
+            throw new NotSupportedException(
+                "Prompt-guided generation is unavailable: the current MobileI2V " +
+                "checkpoint does not use text embeddings in its transformer blocks. " +
+                "A text-conditioned checkpoint is required; the prompt will not be silently ignored.");
+        }
+
         var result = new byte[OutputFrames][];
 
         try
@@ -58,7 +91,7 @@ public class InferenceOrchestrator : IInferenceOrchestrator
             ReportProgress(progress, "Loading models", ProgressLoadingModels, 0, 0);
             ct.ThrowIfCancellationRequested();
 
-            var modelsToLoad = new[] { "vae_encoder.onnx", "qwen2_encoder.onnx", "mobilei2v_unet.onnx", "turbo_vaed.onnx" };
+            var modelsToLoad = new[] { "vae_encoder.onnx", "mobilei2v_unet.onnx", "turbo_vaed.onnx" };
             foreach (var model in modelsToLoad)
             {
                 ct.ThrowIfCancellationRequested();
@@ -80,19 +113,14 @@ public class InferenceOrchestrator : IInferenceOrchestrator
             var inputTensor = LoadAndPreprocessImage(request.ImagePath, VaeInputSize);
             var latent = await RunVaeEncoderAsync(inputTensor, ct);
 
-            // ═══════════════════════════════════════════════════════════════
-            // Step 2 — Encode text prompt via Qwen2 encoder
-            // ═══════════════════════════════════════════════════════════════
-            ReportProgress(progress, "Encoding prompt", ProgressEncodingText, 0, 0);
+            // The currently exported MobileI2V checkpoint is image-conditioned only.
+            // Non-empty prompts are rejected by request validation until a trained
+            // text-conditioned checkpoint and tokenizer are available.
             ct.ThrowIfCancellationRequested();
 
-            var textEmbeddings = await EncodeTextPromptAsync(request.Prompt ?? "", ct);
-
-            // ═══════════════════════════════════════════════════════════════
-            // Steps 3 & 4 — UNet 2-step denoising diffusion
-            // ═══════════════════════════════════════════════════════════════
+            // Steps 2 & 3 — MobileI2V denoising diffusion
             var denoisedLatents = await RunUnetDenoisingAsync(
-                latent, textEmbeddings, request.DiffusionSteps, progress, ct);
+                latent, request.DiffusionSteps, progress, ct);
 
             // ═══════════════════════════════════════════════════════════════
             // Step 5 — Turbo-VAED decode (all 17 frames in a single call)
@@ -131,7 +159,7 @@ public class InferenceOrchestrator : IInferenceOrchestrator
         finally
         {
             // Free model memory — unload in reverse dependency order
-            foreach (var model in new[] { "turbo_vaed", "mobilei2v_unet", "qwen2_encoder", "vae_encoder" })
+            foreach (var model in new[] { "turbo_vaed.onnx", "mobilei2v_unet.onnx", "vae_encoder.onnx" })
             {
                 try { await _modelManager.UnloadModelAsync(model); }
                 catch { /* best-effort cleanup */ }
@@ -235,46 +263,6 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     //  Qwen2 Text Encoder — prompt string → text embeddings
     // ──────────────────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Tokenises the prompt and runs the Qwen2 encoder ONNX model.
-    /// Returns embeddings: [1, sequence_len, 1024].
-    /// For an empty prompt, returns zeroed [1, 1, 1024].
-    /// </summary>
-    private async Task<float[]> EncodeTextPromptAsync(string prompt, CancellationToken ct)
-    {
-        return await Task.Run(() =>
-        {
-            if (string.IsNullOrWhiteSpace(prompt))
-            {
-                return new float[1 * 1 * 896];
-            }
-
-            if (!_modelManager.TryGetSession("qwen2_encoder.onnx", out var session))
-                throw new InvalidOperationException("Qwen2 encoder model not loaded.");
-
-            const int maxSeqLen = 77;
-            var textBytes = System.Text.Encoding.UTF8.GetBytes(prompt);
-            var tokens = new long[maxSeqLen];
-            Array.Fill(tokens, 0L); // pad token
-            for (int i = 0; i < Math.Min(textBytes.Length, maxSeqLen - 2); i++)
-                tokens[i + 1] = textBytes[i];
-            tokens[0] = 1; // <|begin_of_text|>
-            tokens[Math.Min(textBytes.Length + 1, maxSeqLen - 1)] = 2; // <|end_of_text|>
-
-            var mask = new long[maxSeqLen];
-            Array.Fill(mask, 1L);
-
-            var inputs = new[]
-            {
-                CreateInt64NamedValue("input_ids", tokens, new[] { 1, maxSeqLen }),
-                CreateInt64NamedValue("attention_mask", mask, new[] { 1, maxSeqLen })
-            };
-
-            using var results = session.Run(inputs, new[] { "last_hidden_state" });
-            return ReadFloat16Output(results[0]);
-        }, ct);
-    }
-
     // ──────────────────────────────────────────────────────────────────────
     //  UNet 2-Step Denoising — latent + text → denoised 17-frame latent
     // ──────────────────────────────────────────────────────────────────────
@@ -285,7 +273,7 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     /// After denoising, expands the single latent into 17-frame output.
     /// </summary>
     private async Task<float[]> RunUnetDenoisingAsync(
-        float[] latent, float[] textEmbeddings, int steps,
+        float[] latent, int steps,
         IProgress<GenerationProgress>? progress, CancellationToken ct)
     {
         return await Task.Run(() =>
@@ -295,6 +283,27 @@ public class InferenceOrchestrator : IInferenceOrchestrator
 
             if (!_modelManager.TryGetSession("mobilei2v_unet.onnx", out var session))
                 throw new InvalidOperationException("UNet model not loaded.");
+
+            // Fail early if the exported graph does not match the image-only
+            // inference contract. Dynamic dimensions are allowed; tensor ranks
+            // and semantic input/output names are not.
+            var inputMetadata = session.InputMetadata;
+            if (!inputMetadata.TryGetValue("latent", out var latentMetadata) ||
+                latentMetadata.Dimensions.Length != 5 ||
+                !inputMetadata.TryGetValue("timestep", out var timestepMetadata) ||
+                timestepMetadata.Dimensions.Length != 1)
+            {
+                throw new InvalidOperationException(
+                    "MobileI2V ONNX contract mismatch: expected rank-5 'latent' and rank-1 'timestep' inputs.");
+            }
+
+            var outputMetadata = session.OutputMetadata;
+            if (!outputMetadata.TryGetValue("denoised_latent", out var denoisedMetadata) ||
+                denoisedMetadata.Dimensions.Length != 5)
+            {
+                throw new InvalidOperationException(
+                    "MobileI2V ONNX contract mismatch: expected rank-5 'denoised_latent' output.");
+            }
 
             int singleFrameSize = LatentH * LatentW; // 64*64 = 4096
             int vaeChannels = latent.Length / singleFrameSize;
@@ -361,6 +370,13 @@ public class InferenceOrchestrator : IInferenceOrchestrator
                 using var results = session.Run(inputs, new[] { "denoised_latent" });
                 var noisePred = ReadFloat16Output(results[0]);
 
+                if (noisePred.Length != currentLatent.Length)
+                {
+                    throw new InvalidOperationException(
+                        $"MobileI2V output contains {noisePred.Length} values, but the latent contains " +
+                        $"{currentLatent.Length}. The exported graph's output shape is incompatible with its input.");
+                }
+
                 // Apply DDIM denoising step
                 int latentSize = currentLatent.Length;
                 for (int i = 0; i < latentSize; i++)
@@ -416,14 +432,39 @@ public class InferenceOrchestrator : IInferenceOrchestrator
 
             using var results = session.Run(inputs, new[] { "frames" });
 
+            var outputShape = GetTensorDimensions(results[0]);
+            var expectedShape = new[] { 1, 3, OutputFrames, VaeOutputH, VaeOutputW };
+            if (!outputShape.SequenceEqual(expectedShape))
+            {
+                throw new InvalidDataException(
+                    $"Turbo-VAED output tensor shape is incompatible with the app contract. " +
+                    $"Expected [{string.Join(',', expectedShape)}], received [{string.Join(',', outputShape)}]. " +
+                    "Use a decoder export with NCTHW layout and matching temporal/spatial scales.");
+            }
+
             var outputArray = ReadFloat16Output(results[0]);
 
-            var frames = new float[OutputFrames][];
-            int frameSize = 3 * VaeOutputW * VaeOutputH;
-            for (int i = 0; i < OutputFrames; i++)
+            // The decoder output is NCTHW. Repack it into one CHW buffer per frame.
+            int planeSize = VaeOutputH * VaeOutputW;
+            int frameSize = 3 * planeSize;
+            int expectedOutputLength = OutputFrames * frameSize;
+            if (outputArray.Length != expectedOutputLength)
             {
-                frames[i] = new float[frameSize];
-                Array.Copy(outputArray, i * frameSize, frames[i], 0, frameSize);
+                throw new InvalidDataException(
+                    $"Turbo-VAED output contains {outputArray.Length} values; " +
+                    $"expected {expectedOutputLength} for {OutputFrames} RGB frames at {VaeOutputW}x{VaeOutputH}.");
+            }
+
+            var frames = new float[OutputFrames][];
+            for (int frame = 0; frame < OutputFrames; frame++)
+            {
+                frames[frame] = new float[frameSize];
+                for (int channel = 0; channel < 3; channel++)
+                {
+                    int sourceOffset = (channel * OutputFrames + frame) * planeSize;
+                    int targetOffset = channel * planeSize;
+                    Array.Copy(outputArray, sourceOffset, frames[frame], targetOffset, planeSize);
+                }
             }
 
             ReportProgress(progress, "Decoding video", ProgressDecodingEnd, OutputFrames, OutputFrames);
@@ -541,6 +582,18 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     {
         return NamedOnnxValue.CreateFromTensor(name, new DenseTensor<int>(data, shape));
     }
+    private static int[] GetTensorDimensions(NamedOnnxValue value)
+    {
+        try
+        {
+            return value.AsTensor<Half>().Dimensions.ToArray();
+        }
+        catch
+        {
+            return value.AsTensor<float>().Dimensions.ToArray();
+        }
+    }
+
     private static float[] ReadFloat16Output(NamedOnnxValue value)
     {
         // OnnxRuntime 1.27+: NamedOnnxValue no longer exposes .Tensor or .ElementType directly.

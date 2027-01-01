@@ -1393,26 +1393,23 @@ def mobiledit_300m_P1_D16(**kwargs):
 class MobileditONNXWrapper(nn.Module):
     """ONNX-friendly wrapper around Mobiledit.
 
-    Exposes a clean forward(latent, text_emb, timestep) interface.
+    Exposes an image-conditioned forward(latent, timestep) interface.
     guide_image and flow_score are injected as constants.
 
-    NOTE: text_emb is passed to the model's transformer blocks but
-    neither SanaBlock_cross nor SanaBlock_vanila use the y argument
-    in their forward — they only do self-attention + MLP.
-    As a result, the JIT tracer prunes text_emb from the exported
-    ONNX graph (only latent and timestep remain as inputs).
+    The currently available checkpoint's transformer blocks ignore the
+    text-conditioning argument. This wrapper therefore does not expose a
+    misleading text input; prompt guidance requires a separately trained
+    text-conditioned checkpoint.
     """
 
     def __init__(self, model):
         super().__init__()
         self.model = model
 
-    def forward(self, latent, text_emb, timestep):
+    def forward(self, latent, timestep):
         """
         Args:
             latent: (B, C, T, H, W) latent video tensor
-            text_emb: (B, 1, L, C) text embeddings — UNUSED by blocks,
-                pruned from ONNX graph by JIT tracer.
             timestep: (B,) or (B, 1) diffusion timestep
         Returns:
             (B, C_out, T, H, W) predicted denoised latent
@@ -1428,4 +1425,7 @@ class MobileditONNXWrapper(nn.Module):
         # flow_score: default 2.0
         flow_score = torch.full((B,), 2.0, device=latent.device, dtype=latent.dtype)
 
-        return self.model(latent, timestep, guide_image, text_emb, cond_mask, flow_score)
+        # The model's current blocks accept y but do not consume it.
+        # Supply an empty tensor internally without exposing a fake ONNX input.
+        empty_text = latent.new_zeros((B, 1, 120, 896))
+        return self.model(latent, timestep, guide_image, empty_text, cond_mask, flow_score)

@@ -14,7 +14,6 @@ import argparse
 import logging
 import os
 import sys
-import traceback
 from pathlib import Path
 
 import _pickle
@@ -28,6 +27,7 @@ from huggingface_hub import hf_hub_download
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'models'))
 
 from mobiledit import MobileditONNXWrapper, Attention, mobiledit_300m_P1_D16
+from common.checkpoint_validation import validate_checkpoint_coverage
 from common.model_utils import (
     MODEL_CACHE_DIR,
     enable_cuda_optimizations,
@@ -135,12 +135,16 @@ def load_checkpoint(
     )
 
     missing, unexpected = model.load_state_dict(filtered, strict=False)
-    if missing:
-        logger.warning("Missing keys (not in checkpoint): %s", missing)
-    if unexpected:
-        logger.warning("Unexpected keys (not in model): %s", unexpected)
+    # strict=False is needed only because this checkpoint may contain extra
+    # non-DiT state and an explicitly skipped positional embedding. It must
+    # never leave ordinary model parameters randomly initialized.
+    validate_checkpoint_coverage(
+        missing,
+        unexpected,
+        allow_missing_pos_embed=skipped_pos_embed,
+    )
 
-    logger.info("Checkpoint loaded successfully.")
+    logger.info("Checkpoint loaded completely and passed coverage validation.")
 
 
 # ---------------------------------------------------------------------------
@@ -160,27 +164,20 @@ def export_to_onnx(
 
     # Dummy inputs: batch=1 (mobile app uses fixed batch=1), 17 frames,
     # 32x32 spatial, 128 latent channels.
-    # text_emb is accepted by the wrapper but unused by the transformer blocks
-    # (SanaBlock_cross forwards accept y as a parameter but ignore it).
     # Batch=1 avoids OOM on 4 GB GPUs (the attention Q@K^T for batch=2 ×
     # 17 frames × 1024 tokens × 8 heads requires ~18 GiB).
     latent = torch.randn(1, 128, 17, 32, 32, device=device, dtype=torch_dtype)
-    text_emb = torch.randn(1, 300, 896, device=device, dtype=torch_dtype)
     timestep = torch.randint(0, 1000, (1,), device=device, dtype=torch.long)
 
     dummy_inputs = {
         'latent': latent,
-        'text_emb': text_emb,
         'timestep': timestep,
     }
-    input_names = ['latent', 'text_emb', 'timestep']
+    input_names = ['latent', 'timestep']
     output_names = ['denoised_latent']
 
-    # text_emb is included in dynamic_axes for forward compatibility
-    # even though the JIT tracer correctly prunes it from the ONNX graph.
     dynamic_axes = {
         'latent': {0: 'batch', 3: 'height', 4: 'width'},
-        'text_emb': {0: 'batch', 1: 'text_tokens'},
         'timestep': {0: 'batch'},
         'denoised_latent': {0: 'batch', 3: 'height', 4: 'width'},
     }
@@ -239,30 +236,34 @@ def export_to_onnx(
     # Using 1×1×8×8 latent keeps the attention matrix at ~262 KB per layer
     # instead of ~19 GB for the original 17×32×32 export shape.
     latent_verify = torch.randn(1, 128, 1, 8, 8, device='cpu', dtype=torch.float32)
-    text_emb_verify = torch.randn(1, 300, 896, device='cpu', dtype=torch.float32)
     timestep_verify = torch.tensor([500], dtype=torch.long, device='cpu')
 
-    model_input_names = [i.name for i in onnx.load(onnx_path).graph.input]
-    feeds = {}
-    if 'latent' in model_input_names:
-        feeds['latent'] = latent_verify.cpu().numpy()
-    if 'text_emb' in model_input_names:
-        feeds['text_emb'] = text_emb_verify.cpu().numpy()
-    if 'timestep' in model_input_names:
-        feeds['timestep'] = timestep_verify.cpu().numpy()
+    exported_model = onnx.load(onnx_path)
+    model_input_names = {i.name for i in exported_model.graph.input}
+    # Validate the actual inference inputs exposed by the wrapper.
+    required_inputs = {"latent", "timestep"}
+    missing_inputs = required_inputs.difference(model_input_names)
+    if missing_inputs:
+        raise RuntimeError(
+            "Exported MobileI2V ONNX graph is missing required inputs: "
+            + ", ".join(sorted(missing_inputs))
+        )
+
+    feeds = {
+        'latent': latent_verify.cpu().numpy(),
+        'timestep': timestep_verify.cpu().numpy(),
+    }
     try:
         verify_onnx(
             onnx_path,
             feeds=feeds,
             expected_output_names=output_names,
         )
-    except Exception:
-        logger.warning(
-            "ONNX Runtime verification failed. "
-            "The ONNX structural check passed with onnx.checker, so the model is valid. "
-            "Verification error:\n%s",
-            traceback.format_exc(),
-        )
+    except Exception as exc:
+        raise RuntimeError(
+            "ONNX Runtime verification failed. Refusing to accept or package "
+            "a model that has not passed an actual inference check."
+        ) from exc
 
     return str(onnx_path)
 
