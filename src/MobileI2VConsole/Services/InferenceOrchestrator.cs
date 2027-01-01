@@ -8,7 +8,7 @@ namespace MobileI2VConsole.Services;
 
 /// <summary>
 /// Core pipeline coordinator for image-to-video generation.
-/// Orchestrates VAE encode → Qwen2 text encode → UNet denoising → Turbo-VAED decode.
+/// Orchestrates image encoding → MobileI2V denoising → Turbo-VAED decoding.
 /// </summary>
 public class InferenceOrchestrator : IInferenceOrchestrator
 {
@@ -114,19 +114,14 @@ public class InferenceOrchestrator : IInferenceOrchestrator
             var inputTensor = LoadAndPreprocessImage(request.ImagePath, VaeInputSize);
             var latent = await RunVaeEncoderAsync(inputTensor, ct);
 
-            // ═══════════════════════════════════════════════════════════════
-            // Step 2 — Encode text prompt via Qwen2 encoder
-            // ═══════════════════════════════════════════════════════════════
-            ReportProgress(progress, "Encoding prompt", ProgressEncodingText, 0, 0);
+            // The currently exported MobileI2V checkpoint is image-conditioned only.
+            // Non-empty prompts are rejected by request validation until a trained
+            // text-conditioned checkpoint and tokenizer are available.
             ct.ThrowIfCancellationRequested();
 
-            var textEmbeddings = await EncodeTextPromptAsync(request.Prompt ?? "", ct);
-
-            // ═══════════════════════════════════════════════════════════════
-            // Steps 3 & 4 — UNet 2-step denoising diffusion
-            // ═══════════════════════════════════════════════════════════════
+            // Steps 2 & 3 — MobileI2V denoising diffusion
             var denoisedLatents = await RunUnetDenoisingAsync(
-                latent, textEmbeddings, request.DiffusionSteps, progress, ct);
+                latent, request.DiffusionSteps, progress, ct);
 
             // ═══════════════════════════════════════════════════════════════
             // Step 5 — Turbo-VAED decode (all 17 frames in a single call)
@@ -269,46 +264,6 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     //  Qwen2 Text Encoder — prompt string → text embeddings
     // ──────────────────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Tokenises the prompt and runs the Qwen2 encoder ONNX model.
-    /// Returns embeddings: [1, sequence_len, 1024].
-    /// For an empty prompt, returns zeroed [1, 1, 1024].
-    /// </summary>
-    private async Task<float[]> EncodeTextPromptAsync(string prompt, CancellationToken ct)
-    {
-        return await Task.Run(() =>
-        {
-            if (string.IsNullOrWhiteSpace(prompt))
-            {
-                return new float[1 * 1 * 896];
-            }
-
-            if (!_modelManager.TryGetSession("qwen2_encoder.onnx", out var session))
-                throw new InvalidOperationException("Qwen2 encoder model not loaded.");
-
-            const int maxSeqLen = 77;
-            var textBytes = System.Text.Encoding.UTF8.GetBytes(prompt);
-            var tokens = new long[maxSeqLen];
-            Array.Fill(tokens, 0L); // pad token
-            for (int i = 0; i < Math.Min(textBytes.Length, maxSeqLen - 2); i++)
-                tokens[i + 1] = textBytes[i];
-            tokens[0] = 1; // <|begin_of_text|>
-            tokens[Math.Min(textBytes.Length + 1, maxSeqLen - 1)] = 2; // <|end_of_text|>
-
-            var mask = new long[maxSeqLen];
-            Array.Fill(mask, 1L);
-
-            var inputs = new[]
-            {
-                CreateInt64NamedValue("input_ids", tokens, new[] { 1, maxSeqLen }),
-                CreateInt64NamedValue("attention_mask", mask, new[] { 1, maxSeqLen })
-            };
-
-            using var results = session.Run(inputs, new[] { "last_hidden_state" });
-            return ReadFloat16Output(results[0]);
-        }, ct);
-    }
-
     // ──────────────────────────────────────────────────────────────────────
     //  UNet 2-Step Denoising — latent + text → denoised 17-frame latent
     // ──────────────────────────────────────────────────────────────────────
@@ -319,7 +274,7 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     /// After denoising, expands the single latent into 17-frame output.
     /// </summary>
     private async Task<float[]> RunUnetDenoisingAsync(
-        float[] latent, float[] textEmbeddings, int steps,
+        float[] latent, int steps,
         IProgress<GenerationProgress>? progress, CancellationToken ct)
     {
         return await Task.Run(() =>
