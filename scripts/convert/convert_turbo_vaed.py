@@ -13,6 +13,11 @@ model code is required.
 Input:   [B, latent_channels, T, H, W]  float32 — latent video tensor
 Output:  [B, 3, T*8, H*32, W*32]        float32 — decoded RGB frames
 
+The output dimensions are not the Android app's current 17 x 720 x 1280
+contract. The converter reports the exact decoded shape before export; do
+not treat an exported ONNX file as app-compatible unless these dimensions
+and the latent channel count are reconciled with the inference pipeline.
+
 Variants (latent_channels — default LTX):
   - LTX:          latent_channels=128, patch_size=4  (smallest, MobileI2V-relevant)
   - CogVideo5B:   latent_channels=16,  patch_size=1
@@ -38,6 +43,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from common.checkpoint_validation import validate_checkpoint_coverage
 from common.model_utils import MODEL_CACHE_DIR, get_device, get_torch_dtype, export_onnx, verify_onnx
+from common.video_shape import decoded_video_shape
 from models.turbo_vaed_model import build_turbo_vaed_decoder
 
 logger = logging.getLogger(__name__)
@@ -234,6 +240,24 @@ def convert_turbo_vaed(
         dtype=torch_dtype, device=device,
     )
 
+    decoded_frames, decoded_height, decoded_width = decoded_video_shape(
+        dummy_t, dummy_h, dummy_w
+    )
+    logger.info(
+        "Turbo-VAED decoded output shape: [1, 3, %d, %d, %d] "
+        "(frames, height, width)",
+        decoded_frames, decoded_height, decoded_width,
+    )
+    app_contract = (17, 720, 1280)
+    actual_contract = (decoded_frames, decoded_height, decoded_width)
+    if actual_contract != app_contract:
+        logger.warning(
+            "INCOMPATIBLE WITH CURRENT ANDROID DECODER CONTRACT: "
+            "app expects frames/height/width=%s, Turbo-VAED produces %s "
+            "for this export input. The ONNX export is not app-ready.",
+            app_contract, actual_contract,
+        )
+
     dummy_inputs = {"latent": dummy_latent}
     input_names = ["latent"]
     output_names = ["frames"]
@@ -304,7 +328,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--verbose", "-v", action="store_true",
-        help="Print export progress",
+        help="Print ONNX export progress",
     )
     parser.add_argument(
         "--device", type=str, default=None,
