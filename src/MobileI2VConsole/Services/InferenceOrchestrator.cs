@@ -27,7 +27,6 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     // ── Pipeline progress boundaries ───────────────────────────────────────
     private const double ProgressLoadingModels = 0.00;
     private const double ProgressEncodingImage = 0.10;
-    private const double ProgressEncodingText  = 0.15;
     private const double ProgressDiffusionStart = 0.15;
     private const double ProgressDiffusionEnd   = 0.85;
     private const double ProgressDecodingStart  = 0.85;
@@ -160,7 +159,7 @@ public class InferenceOrchestrator : IInferenceOrchestrator
         finally
         {
             // Free model memory — unload in reverse dependency order
-            foreach (var model in new[] { "turbo_vaed.onnx", "mobilei2v_unet.onnx", "qwen2_encoder.onnx", "vae_encoder.onnx" })
+            foreach (var model in new[] { "turbo_vaed.onnx", "mobilei2v_unet.onnx", "vae_encoder.onnx" })
             {
                 try { await _modelManager.UnloadModelAsync(model); }
                 catch { /* best-effort cleanup */ }
