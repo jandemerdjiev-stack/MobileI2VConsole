@@ -418,8 +418,21 @@ public class InferenceOrchestrator : IInferenceOrchestrator
 
             var outputArray = ReadFloat16Output(results[0]);
 
-            var frames = new float[OutputFrames][];
+            // The current app contract is exactly 17 RGB frames at 1280x720.
+            // Turbo-VAED variants may decode at different temporal/spatial scales;
+            // never slice a mismatched tensor into plausible-looking corrupt frames.
             int frameSize = 3 * VaeOutputW * VaeOutputH;
+            int expectedOutputLength = OutputFrames * frameSize;
+            if (outputArray.Length != expectedOutputLength)
+            {
+                throw new InvalidDataException(
+                    $"Turbo-VAED output shape is incompatible with the app contract. " +
+                    $"Expected {OutputFrames} RGB frames at {VaeOutputW}x{VaeOutputH} " +
+                    $"({expectedOutputLength} values), received {outputArray.Length} values. " +
+                    "Use a decoder export whose temporal and spatial scales match the app.");
+            }
+
+            var frames = new float[OutputFrames][];
             for (int i = 0; i < OutputFrames; i++)
             {
                 frames[i] = new float[frameSize];
