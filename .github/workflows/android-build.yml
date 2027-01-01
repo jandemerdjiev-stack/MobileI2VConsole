@@ -13,6 +13,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Run converter validation tests
+        run: python -m unittest discover -s scripts/convert/tests -p "test_checkpoint_validation.py"
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
         with:
