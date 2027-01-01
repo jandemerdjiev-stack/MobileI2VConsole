@@ -1427,5 +1427,5 @@ class MobileditONNXWrapper(nn.Module):
 
         # The model's current blocks accept y but do not consume it.
         # Supply an empty tensor internally without exposing a fake ONNX input.
-        empty_text = latent.new_zeros((B, 1, 896))
+        empty_text = latent.new_zeros((B, 1, 120, 896))
         return self.model(latent, timestep, guide_image, empty_text, cond_mask, flow_score)
