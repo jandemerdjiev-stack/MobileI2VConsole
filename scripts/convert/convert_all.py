@@ -131,7 +131,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Phase 1: VAE Encoder
     # ------------------------------------------------------------------
-    logger.info("\n>>> Phase 1/4: VAE Encoder")
+    logger.info("\n>>> Phase 1/3: VAE Encoder")
     t0 = time.time()
     vae_encoder_path = convert_vae_encoder(
         output_dir=output_dir,
