@@ -242,19 +242,38 @@ def export_to_onnx(
     text_emb_verify = torch.randn(1, 300, 896, device='cpu', dtype=torch.float32)
     timestep_verify = torch.tensor([500], dtype=torch.long, device='cpu')
 
-    model_input_names = [i.name for i in onnx.load(onnx_path).graph.input]
-    # A successful export that prunes text_emb is not a valid image-to-video
-    # model for this app: prompts would have no effect on generated frames.
-    # Fail closed instead of silently packaging an unconditional model.
+    exported_model = onnx.load(onnx_path)
+    model_input_names = {i.name for i in exported_model.graph.input}
+    # A graph input existing by name is not enough: ONNX can retain an input
+    # that has no path to the output. Verify actual data-flow from text_emb.
     required_inputs = {"latent", "text_emb", "timestep"}
     missing_inputs = required_inputs.difference(model_input_names)
     if missing_inputs:
         raise RuntimeError(
             "Exported MobileI2V ONNX graph is missing required inputs: "
             + ", ".join(sorted(missing_inputs))
-            + ". The current vendored transformer blocks do not consume the "
-              "caption embedding. Fix the model architecture/checkpoint mapping "
-              "before packaging this model."
+            + ". Fix the model architecture/checkpoint mapping before packaging."
+        )
+
+    reachable = {"text_emb"}
+    changed = True
+    while changed:
+        changed = False
+        for node in exported_model.graph.node:
+            if any(name in reachable for name in node.input):
+                for name in node.output:
+                    if name and name not in reachable:
+                        reachable.add(name)
+                        changed = True
+
+    output_names_in_graph = {o.name for o in exported_model.graph.output}
+    if not reachable.intersection(output_names_in_graph):
+        raise RuntimeError(
+            "Exported MobileI2V ONNX graph accepts text_emb but does not use it "
+            "to produce any output. Prompts would have no effect on generated "
+            "frames. The current vendored transformer blocks ignore their y "
+            "argument; implement and validate trained text conditioning before "
+            "packaging this model."
         )
     feeds = {}
     if 'latent' in model_input_names:
