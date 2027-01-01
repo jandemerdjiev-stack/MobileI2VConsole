@@ -15,8 +15,7 @@ public class ModelManagerService : IModelManager, IDisposable
 
     private static readonly string[] ModelNames =
     {
-        "vae_encoder.onnx", "qwen2_encoder.onnx",
-        "mobilei2v_unet.onnx", "turbo_vaed.onnx"
+        "vae_encoder.onnx", "mobilei2v_unet.onnx", "turbo_vaed.onnx"
     };
 
     public ModelManagerService(IFileService fileService)
