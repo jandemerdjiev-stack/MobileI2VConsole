@@ -36,6 +36,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from common.checkpoint_validation import validate_checkpoint_coverage
 from common.model_utils import MODEL_CACHE_DIR, get_device, get_torch_dtype, export_onnx, verify_onnx
 from models.turbo_vaed_model import build_turbo_vaed_decoder
 
@@ -201,15 +202,18 @@ def convert_turbo_vaed(
 
     if not decoder_keys:
         logger.warning(
-            "No keys with 'decoder.' prefix found — trying raw state dict"
+            "No keys with 'decoder.' prefix found — matching raw state dict "
+            "against the decoder architecture"
         )
-        decoder_keys = state_dict
+        decoder_state_keys = set(decoder.state_dict())
+        decoder_keys = {
+            k: v for k, v in state_dict.items() if k in decoder_state_keys
+        }
 
     missing, unexpected = decoder.load_state_dict(decoder_keys, strict=False)
-    if missing:
-        logger.warning("Missing keys (%d): %s", len(missing), missing[:8])
-    if unexpected:
-        logger.info("Unexpected keys (expected — encoder/non-decoder): %d", len(unexpected))
+    # Encoder/non-decoder tensors are filtered above for raw checkpoints.
+    # Any missing decoder weight or unexpected prefixed decoder key is fatal.
+    validate_checkpoint_coverage(missing, unexpected)
 
     decoder.to(device, dtype=torch_dtype)
     decoder.eval()
