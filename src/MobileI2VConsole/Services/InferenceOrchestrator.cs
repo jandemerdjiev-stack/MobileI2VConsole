@@ -48,6 +48,13 @@ public class InferenceOrchestrator : IInferenceOrchestrator
         IProgress<GenerationProgress>? progress = null,
         CancellationToken ct = default)
     {
+        if (request.Width != VaeOutputW || request.Height != VaeOutputH)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                $"The current decoder contract supports exactly {VaeOutputW}x{VaeOutputH} frames; " +
+                $"requested {request.Width}x{request.Height}.");
+        }
+
         var result = new byte[OutputFrames][];
 
         try
