@@ -284,6 +284,27 @@ public class InferenceOrchestrator : IInferenceOrchestrator
             if (!_modelManager.TryGetSession("mobilei2v_unet.onnx", out var session))
                 throw new InvalidOperationException("UNet model not loaded.");
 
+            // Fail early if the exported graph does not match the image-only
+            // inference contract. Dynamic dimensions are allowed; tensor ranks
+            // and semantic input/output names are not.
+            var inputMetadata = session.InputMetadata;
+            if (!inputMetadata.TryGetValue("latent", out var latentMetadata) ||
+                latentMetadata.Dimensions.Length != 5 ||
+                !inputMetadata.TryGetValue("timestep", out var timestepMetadata) ||
+                timestepMetadata.Dimensions.Length != 1)
+            {
+                throw new InvalidOperationException(
+                    "MobileI2V ONNX contract mismatch: expected rank-5 'latent' and rank-1 'timestep' inputs.");
+            }
+
+            var outputMetadata = session.OutputMetadata;
+            if (!outputMetadata.TryGetValue("denoised_latent", out var denoisedMetadata) ||
+                denoisedMetadata.Dimensions.Length != 5)
+            {
+                throw new InvalidOperationException(
+                    "MobileI2V ONNX contract mismatch: expected rank-5 'denoised_latent' output.");
+            }
+
             int singleFrameSize = LatentH * LatentW; // 64*64 = 4096
             int vaeChannels = latent.Length / singleFrameSize;
 
@@ -348,6 +369,13 @@ public class InferenceOrchestrator : IInferenceOrchestrator
 
                 using var results = session.Run(inputs, new[] { "denoised_latent" });
                 var noisePred = ReadFloat16Output(results[0]);
+
+                if (noisePred.Length != currentLatent.Length)
+                {
+                    throw new InvalidOperationException(
+                        $"MobileI2V output contains {noisePred.Length} values, but the latent contains " +
+                        $"{currentLatent.Length}. The exported graph's output shape is incompatible with its input.");
+                }
 
                 // Apply DDIM denoising step
                 int latentSize = currentLatent.Length;
