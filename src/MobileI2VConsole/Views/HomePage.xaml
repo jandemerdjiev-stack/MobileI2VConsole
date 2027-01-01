@@ -109,7 +109,7 @@
                                  ProgressColor="#4A90D9"
                                  IsVisible="{Binding IsDownloading}"
                                  HeightRequest="6" />
-                    <Button Text="Download Models"
+                    <Button Text="Install / Check Models"
                             Command="{Binding DownloadModelsCommand}"
                             IsVisible="{Binding IsDownloadNeeded}"
                             BackgroundColor="#E94560"
