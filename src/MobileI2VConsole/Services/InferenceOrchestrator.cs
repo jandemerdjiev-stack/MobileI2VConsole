@@ -74,6 +74,14 @@ public class InferenceOrchestrator : IInferenceOrchestrator
                 "Output frame rate must be greater than zero.");
         }
 
+        if (!string.IsNullOrWhiteSpace(request.Prompt))
+        {
+            throw new NotSupportedException(
+                "Prompt-guided generation is unavailable: the current MobileI2V " +
+                "checkpoint does not use text embeddings in its transformer blocks. " +
+                "A text-conditioned checkpoint is required; the prompt will not be silently ignored.");
+        }
+
         var result = new byte[OutputFrames][];
 
         try
