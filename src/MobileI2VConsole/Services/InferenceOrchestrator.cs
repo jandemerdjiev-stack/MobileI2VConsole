@@ -55,6 +55,25 @@ public class InferenceOrchestrator : IInferenceOrchestrator
                 $"requested {request.Width}x{request.Height}.");
         }
 
+        if (request.FrameCount != OutputFrames)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                $"The current inference pipeline produces exactly {OutputFrames} frames; " +
+                $"requested {request.FrameCount}.");
+        }
+
+        if (request.DiffusionSteps is < 1 or > 2)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                "The current MobileI2V pipeline supports 1 or 2 diffusion steps.");
+        }
+
+        if (request.Fps <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request),
+                "Output frame rate must be greater than zero.");
+        }
+
         var result = new byte[OutputFrames][];
 
         try
