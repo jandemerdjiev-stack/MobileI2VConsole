@@ -28,6 +28,7 @@ from huggingface_hub import hf_hub_download
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'models'))
 
 from mobiledit import MobileditONNXWrapper, Attention, mobiledit_300m_P1_D16
+from common.checkpoint_validation import validate_checkpoint_coverage
 from common.model_utils import (
     MODEL_CACHE_DIR,
     enable_cuda_optimizations,
@@ -135,12 +136,16 @@ def load_checkpoint(
     )
 
     missing, unexpected = model.load_state_dict(filtered, strict=False)
-    if missing:
-        logger.warning("Missing keys (not in checkpoint): %s", missing)
-    if unexpected:
-        logger.warning("Unexpected keys (not in model): %s", unexpected)
+    # strict=False is needed only because this checkpoint may contain extra
+    # non-DiT state and an explicitly skipped positional embedding. It must
+    # never leave ordinary model parameters randomly initialized.
+    validate_checkpoint_coverage(
+        missing,
+        unexpected,
+        allow_missing_pos_embed=skipped_pos_embed,
+    )
 
-    logger.info("Checkpoint loaded successfully.")
+    logger.info("Checkpoint loaded completely and passed coverage validation.")
 
 
 # ---------------------------------------------------------------------------
