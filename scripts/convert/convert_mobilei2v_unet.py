@@ -164,8 +164,6 @@ def export_to_onnx(
 
     # Dummy inputs: batch=1 (mobile app uses fixed batch=1), 17 frames,
     # 32x32 spatial, 128 latent channels.
-    # text_emb is accepted by the wrapper but unused by the transformer blocks
-    # (SanaBlock_cross forwards accept y as a parameter but ignore it).
     # Batch=1 avoids OOM on 4 GB GPUs (the attention Q@K^T for batch=2 ×
     # 17 frames × 1024 tokens × 8 heads requires ~18 GiB).
     latent = torch.randn(1, 128, 17, 32, 32, device=device, dtype=torch_dtype)
@@ -242,8 +240,7 @@ def export_to_onnx(
 
     exported_model = onnx.load(onnx_path)
     model_input_names = {i.name for i in exported_model.graph.input}
-    # A graph input existing by name is not enough: ONNX can retain an input
-    # that has no path to the output. Verify actual data-flow from text_emb.
+    # Validate the actual inference inputs exposed by the wrapper.
     required_inputs = {"latent", "timestep"}
     missing_inputs = required_inputs.difference(model_input_names)
     if missing_inputs:
