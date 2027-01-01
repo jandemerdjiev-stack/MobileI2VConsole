@@ -116,25 +116,33 @@ public partial class HomeViewModel : ObservableObject
     private async Task DownloadModelsAsync()
     {
         IsDownloading = true;
-        DownloadStatusText = "Downloading models...";
+        DownloadProgress = 0;
+        DownloadStatusText = "Checking and installing model files...";
         try
         {
             var progress = new Progress<ModelStatus>(status =>
             {
                 DownloadProgress = status.DownloadProgress;
-                DownloadStatusText = $"Downloading {status.ModelName}... {status.DownloadProgress:P0}";
+                DownloadStatusText = status.IsDownloaded
+                    ? $"Ready: {status.ModelName}"
+                    : $"Missing: {status.ModelName}";
             });
 
-            var success = true;// all models are bundled in assets, so no download is needed. //await _modelManager.DownloadModelsAsync(progress);
-            if (success)
+            var success = await _modelManager.DownloadModelsAsync(progress);
+            var statuses = _modelManager.GetAllStatus();
+            IsModelDownloaded = success && statuses.All(s => s.IsDownloaded);
+            if (IsModelDownloaded)
+                DownloadStatusText = "All ONNX models are installed and ready.";
+            else
             {
-                IsModelDownloaded = true;
-                DownloadStatusText = "All models ready";
+                var missing = string.Join(", ", statuses.Where(s => !s.IsDownloaded).Select(s => s.ModelName));
+                DownloadStatusText = $"Missing ONNX files: {missing}. Convert the source checkpoints to ONNX and place them in Resources/Raw/models, then rebuild the app.";
             }
         }
         catch (Exception ex)
         {
-            DownloadStatusText = $"Download failed: {ex.Message}";
+            IsModelDownloaded = false;
+            DownloadStatusText = $"Model installation failed: {ex.Message}";
         }
         finally
         {
@@ -185,31 +193,14 @@ public partial class HomeViewModel : ObservableObject
     private async Task CheckAndExtractModelsAsync()
     {
         var statuses = _modelManager.GetAllStatus();
-        if (statuses.All(s => s.IsDownloaded))
+        if (statuses.Count > 0 && statuses.All(s => s.IsDownloaded))
         {
             IsModelDownloaded = true;
-            DownloadStatusText = "All models ready";
+            DownloadProgress = 1;
+            DownloadStatusText = "All ONNX models are installed and ready.";
             return;
         }
 
-        // Try extracting bundled models from app package (Resources/Raw)
-        DownloadStatusText = "Extracting bundled models...";
-        try
-        {
-            var success = await _modelManager.DownloadModelsAsync(null);
-            if (success)
-            {
-                IsModelDownloaded = true;
-                DownloadStatusText = "All models ready";
-            }
-            else
-            {
-                DownloadStatusText = "Models need to be downloaded";
-            }
-        }
-        catch
-        {
-            DownloadStatusText = "Models need to be downloaded";
-        }
+        await DownloadModelsAsync();
     }
 }
