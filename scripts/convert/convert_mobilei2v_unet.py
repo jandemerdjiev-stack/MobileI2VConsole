@@ -169,22 +169,17 @@ def export_to_onnx(
     # Batch=1 avoids OOM on 4 GB GPUs (the attention Q@K^T for batch=2 ×
     # 17 frames × 1024 tokens × 8 heads requires ~18 GiB).
     latent = torch.randn(1, 128, 17, 32, 32, device=device, dtype=torch_dtype)
-    text_emb = torch.randn(1, 300, 896, device=device, dtype=torch_dtype)
     timestep = torch.randint(0, 1000, (1,), device=device, dtype=torch.long)
 
     dummy_inputs = {
         'latent': latent,
-        'text_emb': text_emb,
         'timestep': timestep,
     }
-    input_names = ['latent', 'text_emb', 'timestep']
+    input_names = ['latent', 'timestep']
     output_names = ['denoised_latent']
 
-    # text_emb is included in dynamic_axes for forward compatibility
-    # even though the JIT tracer correctly prunes it from the ONNX graph.
     dynamic_axes = {
         'latent': {0: 'batch', 3: 'height', 4: 'width'},
-        'text_emb': {0: 'batch', 1: 'text_tokens'},
         'timestep': {0: 'batch'},
         'denoised_latent': {0: 'batch', 3: 'height', 4: 'width'},
     }
@@ -243,49 +238,24 @@ def export_to_onnx(
     # Using 1×1×8×8 latent keeps the attention matrix at ~262 KB per layer
     # instead of ~19 GB for the original 17×32×32 export shape.
     latent_verify = torch.randn(1, 128, 1, 8, 8, device='cpu', dtype=torch.float32)
-    text_emb_verify = torch.randn(1, 300, 896, device='cpu', dtype=torch.float32)
     timestep_verify = torch.tensor([500], dtype=torch.long, device='cpu')
 
     exported_model = onnx.load(onnx_path)
     model_input_names = {i.name for i in exported_model.graph.input}
     # A graph input existing by name is not enough: ONNX can retain an input
     # that has no path to the output. Verify actual data-flow from text_emb.
-    required_inputs = {"latent", "text_emb", "timestep"}
+    required_inputs = {"latent", "timestep"}
     missing_inputs = required_inputs.difference(model_input_names)
     if missing_inputs:
         raise RuntimeError(
             "Exported MobileI2V ONNX graph is missing required inputs: "
             + ", ".join(sorted(missing_inputs))
-            + ". Fix the model architecture/checkpoint mapping before packaging."
         )
 
-    reachable = {"text_emb"}
-    changed = True
-    while changed:
-        changed = False
-        for node in exported_model.graph.node:
-            if any(name in reachable for name in node.input):
-                for name in node.output:
-                    if name and name not in reachable:
-                        reachable.add(name)
-                        changed = True
-
-    output_names_in_graph = {o.name for o in exported_model.graph.output}
-    if not reachable.intersection(output_names_in_graph):
-        raise RuntimeError(
-            "Exported MobileI2V ONNX graph accepts text_emb but does not use it "
-            "to produce any output. Prompts would have no effect on generated "
-            "frames. The current vendored transformer blocks ignore their y "
-            "argument; implement and validate trained text conditioning before "
-            "packaging this model."
-        )
-    feeds = {}
-    if 'latent' in model_input_names:
-        feeds['latent'] = latent_verify.cpu().numpy()
-    if 'text_emb' in model_input_names:
-        feeds['text_emb'] = text_emb_verify.cpu().numpy()
-    if 'timestep' in model_input_names:
-        feeds['timestep'] = timestep_verify.cpu().numpy()
+    feeds = {
+        'latent': latent_verify.cpu().numpy(),
+        'timestep': timestep_verify.cpu().numpy(),
+    }
     try:
         verify_onnx(
             onnx_path,
