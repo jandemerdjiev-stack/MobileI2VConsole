@@ -243,6 +243,19 @@ def export_to_onnx(
     timestep_verify = torch.tensor([500], dtype=torch.long, device='cpu')
 
     model_input_names = [i.name for i in onnx.load(onnx_path).graph.input]
+    # A successful export that prunes text_emb is not a valid image-to-video
+    # model for this app: prompts would have no effect on generated frames.
+    # Fail closed instead of silently packaging an unconditional model.
+    required_inputs = {"latent", "text_emb", "timestep"}
+    missing_inputs = required_inputs.difference(model_input_names)
+    if missing_inputs:
+        raise RuntimeError(
+            "Exported MobileI2V ONNX graph is missing required inputs: "
+            + ", ".join(sorted(missing_inputs))
+            + ". The current vendored transformer blocks do not consume the "
+              "caption embedding. Fix the model architecture/checkpoint mapping "
+              "before packaging this model."
+        )
     feeds = {}
     if 'latent' in model_input_names:
         feeds['latent'] = latent_verify.cpu().numpy()
