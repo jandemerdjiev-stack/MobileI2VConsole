@@ -423,27 +423,39 @@ public class InferenceOrchestrator : IInferenceOrchestrator
 
             using var results = session.Run(inputs, new[] { "frames" });
 
+            var outputShape = GetTensorDimensions(results[0]);
+            var expectedShape = new[] { 1, 3, OutputFrames, VaeOutputH, VaeOutputW };
+            if (!outputShape.SequenceEqual(expectedShape))
+            {
+                throw new InvalidDataException(
+                    $"Turbo-VAED output tensor shape is incompatible with the app contract. " +
+                    $"Expected [{string.Join(',', expectedShape)}], received [{string.Join(',', outputShape)}]. " +
+                    "Use a decoder export with NCTHW layout and matching temporal/spatial scales.");
+            }
+
             var outputArray = ReadFloat16Output(results[0]);
 
-            // The current app contract is exactly 17 RGB frames at 1280x720.
-            // Turbo-VAED variants may decode at different temporal/spatial scales;
-            // never slice a mismatched tensor into plausible-looking corrupt frames.
-            int frameSize = 3 * VaeOutputW * VaeOutputH;
+            // The decoder output is NCTHW. Repack it into one CHW buffer per frame.
+            int planeSize = VaeOutputH * VaeOutputW;
+            int frameSize = 3 * planeSize;
             int expectedOutputLength = OutputFrames * frameSize;
             if (outputArray.Length != expectedOutputLength)
             {
                 throw new InvalidDataException(
-                    $"Turbo-VAED output shape is incompatible with the app contract. " +
-                    $"Expected {OutputFrames} RGB frames at {VaeOutputW}x{VaeOutputH} " +
-                    $"({expectedOutputLength} values), received {outputArray.Length} values. " +
-                    "Use a decoder export whose temporal and spatial scales match the app.");
+                    $"Turbo-VAED output contains {outputArray.Length} values; " +
+                    $"expected {expectedOutputLength} for {OutputFrames} RGB frames at {VaeOutputW}x{VaeOutputH}.");
             }
 
             var frames = new float[OutputFrames][];
-            for (int i = 0; i < OutputFrames; i++)
+            for (int frame = 0; frame < OutputFrames; frame++)
             {
-                frames[i] = new float[frameSize];
-                Array.Copy(outputArray, i * frameSize, frames[i], 0, frameSize);
+                frames[frame] = new float[frameSize];
+                for (int channel = 0; channel < 3; channel++)
+                {
+                    int sourceOffset = (channel * OutputFrames + frame) * planeSize;
+                    int targetOffset = channel * planeSize;
+                    Array.Copy(outputArray, sourceOffset, frames[frame], targetOffset, planeSize);
+                }
             }
 
             ReportProgress(progress, "Decoding video", ProgressDecodingEnd, OutputFrames, OutputFrames);
@@ -561,6 +573,18 @@ public class InferenceOrchestrator : IInferenceOrchestrator
     {
         return NamedOnnxValue.CreateFromTensor(name, new DenseTensor<int>(data, shape));
     }
+    private static int[] GetTensorDimensions(NamedOnnxValue value)
+    {
+        try
+        {
+            return value.AsTensor<Half>().Dimensions.ToArray();
+        }
+        catch
+        {
+            return value.AsTensor<float>().Dimensions.ToArray();
+        }
+    }
+
     private static float[] ReadFloat16Output(NamedOnnxValue value)
     {
         // OnnxRuntime 1.27+: NamedOnnxValue no longer exposes .Tensor or .ElementType directly.
