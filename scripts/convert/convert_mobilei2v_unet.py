@@ -293,13 +293,11 @@ def export_to_onnx(
             feeds=feeds,
             expected_output_names=output_names,
         )
-    except Exception:
-        logger.warning(
-            "ONNX Runtime verification failed. "
-            "The ONNX structural check passed with onnx.checker, so the model is valid. "
-            "Verification error:\n%s",
-            traceback.format_exc(),
-        )
+    except Exception as exc:
+        raise RuntimeError(
+            "ONNX Runtime verification failed. Refusing to accept or package "
+            "a model that has not passed an actual inference check."
+        ) from exc
 
     return str(onnx_path)
 
