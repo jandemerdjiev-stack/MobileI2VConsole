@@ -92,7 +92,7 @@ public class InferenceOrchestrator : IInferenceOrchestrator
             ReportProgress(progress, "Loading models", ProgressLoadingModels, 0, 0);
             ct.ThrowIfCancellationRequested();
 
-            var modelsToLoad = new[] { "vae_encoder.onnx", "qwen2_encoder.onnx", "mobilei2v_unet.onnx", "turbo_vaed.onnx" };
+            var modelsToLoad = new[] { "vae_encoder.onnx", "mobilei2v_unet.onnx", "turbo_vaed.onnx" };
             foreach (var model in modelsToLoad)
             {
                 ct.ThrowIfCancellationRequested();
